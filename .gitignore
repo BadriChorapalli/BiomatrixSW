@@ -58,3 +58,7 @@ Desktop.ini
 # Claude / GitHub config (local only)
 .claude/
 .github/
+
+# UI mockups are working files: never committed
+mockups/
+mocks/
