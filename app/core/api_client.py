@@ -536,7 +536,7 @@ def sync_device_users(users, school_id=None):
 
 # ── Bulk Fallback Mark (bio_code → server resolves user_id) ─────────────────
 
-def bulk_mark_by_biocodes(records):
+def bulk_mark_by_biocodes(records, recovery=False):
     """POST /biometric/upload/direct/ — fallback bulk mark using raw bio_codes.
 
     The server resolves bio_code → SI user_id via StaffBiometricCode, so this
@@ -559,7 +559,7 @@ def bulk_mark_by_biocodes(records):
                       "unmatched": 0, "unmatched_codes": []}
     try:
         r = requests.post(
-            f"{BASE_URL}/biometric/upload/direct/",
+            f"{BASE_URL}/biometric/upload/{'recovery' if recovery else 'direct'}/",
             json={"school_id": int(school_id), "records": records},
             headers=_headers(),
             timeout=30,
@@ -609,12 +609,20 @@ def run_fallback_sync(date_str, log_callback=None):
 
     ok, detail = bulk_mark_by_biocodes(payload)
     if ok:
-        for entry in payload:
-            db.save_marked_today(entry["bio_code"], date_str, entry.get("check_out"))
-        created   = detail.get("imported", 0) if isinstance(detail, dict) else 0
-        updated   = detail.get("updated", 0) if isinstance(detail, dict) else 0
-        unmatched = detail.get("skipped_unmatched", 0) if isinstance(detail, dict) else 0
-        log(f"[Fallback] {len(payload)} sent — {created} created, {updated} updated, {unmatched} unmatched on server")
+        if not isinstance(detail, dict):
+            return False, {"error": "Invalid server response"}
+        skipped = set(map(str, detail.get("unmatched_codes", [])))
+        created = detail.get("created", detail.get("imported", 0))
+        updated = detail.get("updated", 0)
+        accepted = created + updated + detail.get("unchanged", 0)
+        unmatched = detail.get("unmatched", detail.get("skipped_unmatched", 0))
+        if accepted + len(skipped) == len(payload) and len(skipped) == unmatched:
+            for entry in payload:
+                if entry["bio_code"] not in skipped:
+                    db.save_marked_today(entry["bio_code"], date_str, entry.get("check_out"))
+        detail.update(imported=created, skipped_unmatched=unmatched)
+        log(f"[Fallback] {created} created, {updated} updated, {unmatched} unmatched on server "
+            + format_codes(skipped))
     else:
         log(f"[Fallback] Failed: {detail}")
 
@@ -997,42 +1005,52 @@ def _derive_daily_records(punches):
     return daily
 
 
+def format_codes(codes):
+    return ", ".join(sorted(set(map(str, codes)), key=lambda c: (not c.isdigit(), int(c) if c.isdigit() else 0, c)))
+
+
 def upload_attendance(records, device_name):
-    if not is_device_approved():
-        return False, "Device not approved by School Insights. Register in the Registration tab.", 0
+    """Upload one day to the guarded endpoint, including later checkouts."""
+    daily = _derive_daily_records(records)
+    if not daily:
+        return True, "No punches.", 0
+    day = daily[0]["date"]
+    mappings = db.get_all_code_mappings()
+    marked = db.get_marked_today(day)
+    missing = set()
+    pending = []
+    for row in daily:
+        code = str(row["user_id"])
+        if code not in mappings:
+            missing.add(code)
+        elif code not in marked or (row["check_out"] and row["check_out"] > (marked[code] or "")):
+            pending.append(dict(bio_code=code, expected_user_id=mappings[code]["si_user_id"],
+                                date=day, check_in=row["check_in"],
+                                check_out=row["check_out"]))
 
-    school_id = db.get_setting("si_school_id", "")
-    if not school_id:
-        return False, "School ID not set. Complete device registration first.", 0
+    def summary(message):
+        return message + (f" | {len(missing)} unmapped: {format_codes(missing)}" if missing else "")
 
-    daily_records = _derive_daily_records(records)
-    if not daily_records:
-        return True, "No records to upload.", 0
-
-    code_mappings = db.get_all_code_mappings()  # bio_code → {si_user_id, si_name}
-
-    marked, unmatched, failed = 0, 0, 0
-    for rec in daily_records:
-        mapping = code_mappings.get(str(rec["user_id"]))
-        if not mapping:
-            unmatched += 1
-            continue
-        ok, msg = mark_attendance(
-            mapping["si_user_id"],
-            rec["date"],
-            rec["check_in"],
-            rec["check_out"],
-        )
-        if ok:
-            marked += 1
-        else:
-            failed += 1
-
-    total = len(daily_records)
-    parts = [f"{marked} marked"]
-    if unmatched:
-        parts.append(f"{unmatched} unmapped (assign codes in Staff tab)")
-    if failed:
-        parts.append(f"{failed} failed")
-    msg = f"Uploaded {marked}/{total} records. " + ", ".join(parts)
-    return True, msg.strip(), marked
+    if not pending:
+        return bool(mappings), summary("No pending mapped punches."), 0
+    ok, detail = bulk_mark_by_biocodes(pending, recovery=True)
+    if not ok or not isinstance(detail, dict):
+        return False, summary("Recovery upload failed. Check approval and server version."), 0
+    missing.update(map(str, detail.get("unmatched_codes", [])))
+    locked = set(map(str, detail.get("locked_codes", [])))
+    protected = set(map(str, detail.get("protected_codes", [])))
+    inactive = set(map(str, detail.get("inactive_codes", [])))
+    accepted = sum(detail.get(k, 0) for k in ("created", "updated", "unchanged"))
+    saved = [r for r in pending if r["bio_code"] not in missing | locked | protected | inactive]
+    if len(saved) != accepted:
+        return False, summary("Incomplete server result. Retry required."), accepted
+    for row in saved:
+        db.save_marked_today(row["bio_code"], day, row["check_out"])
+    msg = f"{accepted} confirmed"
+    if locked:
+        msg += f" | payroll locked: {format_codes(locked)}"
+    if inactive:
+        msg += f" | inactive: {format_codes(inactive)}"
+    if protected:
+        msg += f" | protected: {format_codes(protected)}"
+    return True, summary(msg), accepted

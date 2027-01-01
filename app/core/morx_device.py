@@ -165,7 +165,7 @@ def get_device_users(ip, port, password, **kwargs):
         return False, str(e)
 
 
-def pull_attendance(ip, port, password, target_date=None, since=None, **kwargs):
+def pull_attendance(ip, port, password, target_date=None, since=None, start_date=None, **kwargs):
     """Return (True, list[dict]) or (False, error_str).
 
     Each dict: {user_id, name, date, time, datetime, status, status_code, punch}
@@ -196,15 +196,14 @@ def pull_attendance(ip, port, password, target_date=None, since=None, **kwargs):
 
         if status != 1:
             s.close()
-            return True, []
+            _unlock(ip, port, password)
+            return (False, "Morx log read rejected") if count_raw else (True, [])
 
         raw = _drain(s, timeout=30.0)
         s.close()
         _unlock(ip, port, password)
 
-        all_logs = _parse_log_stream(raw, count_raw)
-        if _looks_desynced(all_logs):
-            all_logs = _parse_log_stream_resync(raw)
+        all_logs = _decode_logs(raw, count_raw)
 
         result = []
         for log in all_logs:
@@ -214,7 +213,7 @@ def pull_attendance(ip, port, password, target_date=None, since=None, **kwargs):
                 dt = datetime.strptime(log["datetime"], "%Y-%m-%d %H:%M:%S")
             except ValueError:
                 continue
-            if dt.date() != target_date:
+            if not (start_date or target_date) <= dt.date() <= target_date:
                 continue
             if since is not None and dt <= since:
                 continue
@@ -237,11 +236,32 @@ def pull_attendance(ip, port, password, target_date=None, since=None, **kwargs):
 
 # ── Stream parsers ────────────────────────────────────────────────────────────
 
+_FRAME = bytes.fromhex("5a a5 2d 01")
+
+
+def _unframe(data):
+    """The 1,020-byte payload boundary can split a record across packets."""
+    chunks = []
+    for offset in range(0, len(data), 1026):
+        packet = data[offset:offset + 1026]
+        if (len(packet) < 6 or not packet.startswith(_FRAME)
+                or _cs16(packet[:-2]) != int.from_bytes(packet[-2:], "little")):
+            raise ValueError("Incomplete or damaged Morx packet")
+        chunks.append(packet[4:-2])
+    return b"".join(chunks)
+
+
 def _parse_user_stream(data: bytes) -> list:
     """Parse 8-byte user/finger records from the ReadAllUserID data stream.
 
     Format: [5a a5 2d 01 batch_sep] [user_id 4B LE] [e_mach 1B] [finger 1B] [priv 1B] [enable 1B]
     """
+    if data.startswith(_FRAME):
+        payload = _unframe(data)
+        if len(payload) % 8:
+            raise ValueError("Incomplete Morx enrollment record")
+        return [{"user_id": uid, "privilege": privilege}
+                for uid, privilege in struct.iter_unpack("<IxxBx", payload)]
     records = []
     i, n = 0, len(data)
     while i < n - 7:
@@ -259,6 +279,24 @@ def _parse_user_stream(data: bytes) -> list:
         else:
             i += 1
     return records
+
+
+def _decode_logs(raw, count):
+    data = raw[14:] if raw.startswith(b"\xa5\x5a") else raw
+    if data.startswith(_FRAME):
+        payload = _unframe(data)
+        if len(payload) != count * 12:
+            raise ValueError("Incomplete Morx log stream")
+        base = datetime(2000, 1, 1)
+        return [{"enroll_no": uid, "verify_mode": mode,
+                 "datetime": (base + timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S")}
+                for seconds, uid, mode in struct.iter_unpack("<IIBxxx", payload)]
+    logs = _parse_log_stream(raw, count)
+    if _looks_desynced(logs):
+        logs = _parse_log_stream_resync(raw)
+    if len(logs) != count or _looks_desynced(logs):
+        raise ValueError("Invalid Morx log stream")
+    return logs
 
 
 def _parse_log_stream(data: bytes, count: int) -> list:

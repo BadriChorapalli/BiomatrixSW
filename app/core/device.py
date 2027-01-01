@@ -78,14 +78,14 @@ def test_connection(ip, port, password, force_udp=False, brand="essl"):
                 pass
 
 
-def pull_attendance(ip, port, password, target_date=None, since=None, force_udp=False, brand="essl"):
+def pull_attendance(ip, port, password, target_date=None, since=None, force_udp=False, brand="essl", start_date=None):
     """Pull attendance records from device.
 
     since     : datetime — if given, only return records with timestamp > since.
     force_udp : bool     — True for older ZKTeco-compatible devices that need UDP.
     """
     if _is_morx(brand):
-        ok, result = _morx.pull_attendance(ip, port, password, target_date=target_date, since=since)
+        ok, result = _morx.pull_attendance(ip, port, password, target_date=target_date, since=since, start_date=start_date)
         if ok:
             _enrich_names(result)
         return ok, result
@@ -100,7 +100,7 @@ def pull_attendance(ip, port, password, target_date=None, since=None, force_udp=
         all_records = conn.get_attendance()
         records = [
             a for a in all_records
-            if a.timestamp.date() == target_date
+            if (start_date or target_date) <= a.timestamp.date() <= target_date
             and (since is None or a.timestamp > since)
         ]
         records.sort(key=lambda x: x.timestamp)
