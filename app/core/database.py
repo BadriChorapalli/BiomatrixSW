@@ -356,3 +356,17 @@ def get_logs(limit=100):
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def last_daily_success(device_id):
+    """Seed upgrades from legacy daily runs (SQLite stores sync times in UTC)."""
+    conn = get_conn()
+    try:
+        row = conn.execute("""
+            SELECT date(synced_at, 'localtime') FROM sync_logs
+            WHERE device_id=? AND status='SUCCESS' AND message NOT LIKE '% failed%'
+            ORDER BY id DESC LIMIT 1
+        """, (device_id,)).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()

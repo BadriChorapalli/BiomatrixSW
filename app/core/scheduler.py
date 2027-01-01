@@ -6,7 +6,7 @@ import queue
 import collections
 from datetime import date
 from . import database as db
-from .sync import sync_all_devices, sync_device_users_all, sync_code_mappings_job
+from .sync import sync_device, sync_all_devices, sync_device_users_all, sync_code_mappings_job
 
 # ── Daily upload scheduler ────────────────────────────────────────────────────
 
@@ -129,6 +129,10 @@ def _mark_records_for_device(device, today, records, log_callback):
         "skipped": False,
     }
 
+    from .api_client import format_codes
+    skipped = {str(row["user_id"]) for row in records} - set(code_mappings)
+    if skipped:
+        _log(log_callback, f"[Command] {len(skipped)} unmapped: {format_codes(skipped)}")
     if not approved:
         result["skipped"] = True
         result["message"] = "Device not approved in School Insights"
@@ -446,6 +450,7 @@ def _run_poll(interval_minutes, log_callback):
     # Track per-device last pull time so we only fetch new records each cycle
     last_pull = {}
     last_command_poll_at = 0
+    recovery_attempt = {}
 
     def poll_commands_if_due(force=False):
         nonlocal last_command_poll_at
@@ -495,6 +500,21 @@ def _run_poll(interval_minutes, log_callback):
 
                 divider(f"Poll — {device['name']}")
 
+                # A PC may be off at the scheduled time every day. Recover on
+                # the first poll after startup/day rollover as well.
+                device_id = device["id"]
+                if (approved and code_mappings and recovery_attempt.get(device_id) != today
+                        and db.get_setting(f"daily_sync_{device_id}") != today.isoformat()):
+                    recovery_attempt[device_id] = today
+                    try:
+                        recovered, _ = sync_device(device, log_callback=log)
+                        if recovered:
+                            last_pull[device_id] = now
+                            _post_heartbeat(log_callback, True, _count_records_today(today.isoformat(), device_id))
+                            continue
+                    except Exception as exc:
+                        log(f"Recovery interrupted ({type(exc).__name__}). Daily sync will retry.")
+
                 # ── Pull from device ──────────────────────────────────────
                 since = last_pull.get(device["id"])
                 ok, result = pull_attendance(
@@ -534,6 +554,11 @@ def _run_poll(interval_minutes, log_callback):
                 _post_heartbeat(log_callback, True, _count_records_today(today.isoformat(), device["id"]))
 
                 # ── Mark attendance ───────────────────────────────────────
+                from .api_client import format_codes
+                all_today_records = db.get_attendance_by_date(today.isoformat(), device["id"])
+                no_map = {str(r["user_id"]) for r in all_today_records} - set(code_mappings)
+                if no_map:
+                    log(f"⚠ {len(no_map)} unmapped: {format_codes(no_map)}")
                 if not approved:
                     log("⚠ Marking skipped  —  device not approved in School Insights")
                 elif not code_mappings:
@@ -543,36 +568,16 @@ def _run_poll(interval_minutes, log_callback):
                     mapped_codes       = set(code_mappings.keys())
                     marked_today_data  = db.get_marked_today(today_str)  # bio_code → check_out
                     marked_codes       = set(marked_today_data.keys())
-                    all_today_records  = db.get_attendance_by_date(today_str, device["id"])
                     device_codes_today = set(str(r["user_id"]) for r in all_today_records)
 
                     matched  = mapped_codes & device_codes_today
                     no_punch = mapped_codes - device_codes_today
-                    no_map   = device_codes_today - mapped_codes
+
 
                     log(f"   Staff mapped : {len(mapped_codes)}  |  "
                         f"Punched today : {len(device_codes_today)}  |  "
                         f"Matched : {len(matched)}  |  "
                         f"No punch : {len(no_punch)}")
-
-                    if no_map:
-                        def _sort_codes(codes):
-                            try:
-                                return ', '.join(str(c) for c in sorted(codes, key=lambda x: int(x)))
-                            except (ValueError, TypeError):
-                                return ', '.join(sorted(codes))
-                        preview = _sort_codes(list(no_map)[:8])
-                        log(f"⚠ {len(no_map)} device user(s) have no bio-code mapping — "
-                            f"codes: {preview}"
-                            + (" ..." if len(no_map) > 8 else ""))
-                        if no_punch:
-                            no_punch_codes = ', '.join(
-                                f"{c}({code_mappings[c]['si_name'].split()[0]})"
-                                for c in sorted(no_punch)
-                                if c in code_mappings
-                            )
-                            log(f"   ↳ Bio-code mismatch? Unmatched staff codes: {no_punch_codes}"
-                                f" — check these against the {len(no_map)} unmapped device codes above")
 
                     # Staff not marked at all today
                     missed = mapped_codes - marked_codes

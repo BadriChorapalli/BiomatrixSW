@@ -319,7 +319,7 @@ class HistoryTab(ctk.CTkFrame):
 
     def _fallback_sync(self):
         """Send unmarked records for the selected date to /biometric/upload/direct/."""
-        from ..core.api_client import run_fallback_sync
+        from ..core.api_client import run_fallback_sync, format_codes
 
         date_str = self.date_var.get().strip()
         records = db.get_attendance_by_date(date_str)
@@ -352,7 +352,8 @@ class HistoryTab(ctk.CTkFrame):
                 skipped   = detail.get("skipped_unmatched", 0) if isinstance(detail, dict) else 0
                 msg = f"Fallback sync done — {created} created, {updated} updated"
                 if skipped:
-                    msg += f", {skipped} unmatched (no server mapping)"
+                    msg += f", {skipped} unmatched: " + format_codes(detail.get("unmatched_codes", []))
+                    self.after(0, lambda: self.main_window.append_log(msg))
                 color = "#a5d6a7"
             else:
                 msg = f"Fallback sync failed: {detail}"

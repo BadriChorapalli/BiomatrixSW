@@ -1,6 +1,7 @@
 import csv
 import os
-from datetime import date
+from datetime import date, timedelta
+from collections import defaultdict
 from . import database as db
 from .device import pull_attendance, get_device_users
 from .api_client import upload_attendance, sync_device_users
@@ -20,49 +21,50 @@ def save_csv(records, device_name, target_date):
 
 
 def sync_device(device, target_date=None, log_callback=None):
+    """Replay the last successful day inclusively, using one device read."""
+    today = date.today()
+    end = target_date or today
+    key = f"daily_sync_{device['id']}"
+    start = end
     if target_date is None:
-        target_date = date.today()
+        cursor = db.get_setting(key)
+        if not cursor:
+            legacy = db.last_daily_success(device["id"])
+            cursor = legacy or today.isoformat()
+            # Anchor first-run failures, too. Never infer a historical start on a new PC.
+            db.set_setting(key, cursor)
+        start = min(today, date.fromisoformat(cursor))
 
-    def log(msg):
+    def report(status, pulled, uploaded, message):
+        db.add_log(device["id"], device["name"], status, pulled, uploaded, message)
         if log_callback:
-            log_callback(msg)
+            log_callback(f"[{device['name']}] {message}")
 
-    log(f"[{device['name']}] Connecting to {device['ip']}:{device['port']}...")
     ok, result = pull_attendance(
-        device["ip"], device["port"], device["password"], target_date,
-        force_udp=bool(device.get("force_udp", 0)),
-        brand=device.get("brand", "essl"),
+        device["ip"], device["port"], device["password"], end, start_date=start,
+        force_udp=bool(device.get("force_udp", 0)), brand=device.get("brand", "essl"),
     )
-
     if not ok:
         msg = f"Failed to pull data: {result}"
-        log(f"[{device['name']}] {msg}")
-        db.add_log(device["id"], device["name"], "FAILED", 0, 0, msg)
+        report("FAILED", 0, 0, msg)
         return False, msg
 
-    records = result
-    log(f"[{device['name']}] Pulled {len(records)} records for {target_date}")
-
-    csv_path = save_csv(records, device["name"], target_date)
-    log(f"[{device['name']}] Saved CSV: {csv_path}")
-
-    save_attendance(device["id"], device["name"], records)
-    log(f"[{device['name']}] Saved to local database")
-
-    if not records:
-        msg = "No records for today."
-        db.add_log(device["id"], device["name"], "SUCCESS", 0, 0, msg)
-        return True, msg
-
-    api_ok, api_msg, uploaded = upload_attendance(records, device["name"])
-    if api_ok:
-        log(f"[{device['name']}] {api_msg}")
-        db.add_log(device["id"], device["name"], "SUCCESS", len(records), uploaded, api_msg)
-    else:
-        log(f"[{device['name']}] Upload skipped/failed: {api_msg}")
-        db.add_log(device["id"], device["name"], "CSV_ONLY", len(records), 0, api_msg)
-
-    return True, f"Pulled {len(records)} records. {api_msg}"
+    days = defaultdict(list)
+    for record in result:
+        days[record["date"]].append(record)
+    complete = True
+    day = start
+    while day <= end:
+        records = days[day.isoformat()]
+        save_csv(records, device["name"], day)
+        save_attendance(device["id"], device["name"], records)
+        success, msg, uploaded = upload_attendance(records, device["name"])
+        complete = complete and success
+        report("SUCCESS" if success else "CSV_ONLY", len(records), uploaded, f"{day} | Pulled {len(records)} | {msg}")
+        if complete and target_date is None:
+            db.set_setting(key, day.isoformat())
+        day += timedelta(days=1)
+    return complete, f"Pulled {len(result)} records for {start} through {end}. {msg}"
 
 
 def sync_all_devices(log_callback=None):
@@ -73,7 +75,13 @@ def sync_all_devices(log_callback=None):
         return
 
     for device in devices:
-        sync_device(device, log_callback=log_callback)
+        try:
+            sync_device(device, log_callback=log_callback)
+        except Exception as exc:
+            msg = f"Sync interrupted ({type(exc).__name__}). Will retry."
+            db.add_log(device["id"], device["name"], "FAILED", 0, 0, msg)
+            if log_callback:
+                log_callback(msg)
 
 
 def sync_device_users_all(log_callback=None):
